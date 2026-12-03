@@ -2,29 +2,64 @@
 
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
-const { execSync } = require('child_process');
+const { execFileSync, execSync } = require('child_process');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist_fpk');
 
-console.log('[fnOS Builder] Starting NovelAI .fpk multi-architecture packaging...');
+console.log('[fnOS Builder] Starting NovelAI .fpk multi-architecture packaging via fnpack...');
 
-// 1. Ensure cmd files are executable
+// 1. Ensure cmd and CGI scripts are executable
 execSync(`chmod +x "${path.join(ROOT_DIR, 'cmd')}"/* 2>/dev/null || true`);
+if (fs.existsSync(path.join(ROOT_DIR, 'app/ui/index.cgi'))) {
+  try {
+    fs.chmodSync(path.join(ROOT_DIR, 'app/ui/index.cgi'), 0o755);
+  } catch {}
+}
 
-// 1.1 Ensure frontend is built
+// 1.1 Locate official fnpack CLI
+function resolveFnpackBinary() {
+  const candidates = [
+    process.env.FNPACK_BIN,
+    path.join(ROOT_DIR, 'fnpack'),
+    '/usr/local/bin/fnpack',
+    'fnpack'
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      execFileSync(candidate, ['--help'], { stdio: 'ignore' });
+      return candidate;
+    } catch {}
+  }
+  return null;
+}
+
+const fnpackBin = resolveFnpackBinary();
+if (!fnpackBin) {
+  console.error(
+    'Error: Official "fnpack" CLI not found in PATH.\n' +
+      'Please download fnpack from https://developer.fnnas.com/docs/cli/fnpack/ or set FNPACK_BIN.'
+  );
+  process.exit(1);
+}
+console.log(`Using fnpack binary: ${fnpackBin}`);
+
+// 1.2 Ensure frontend is built
 const uiDistIndex = path.join(ROOT_DIR, 'app/ui/dist/index.html');
 const skipFrontend = process.argv.includes('--skip-frontend') || process.env.SKIP_FRONTEND === 'true';
 if (!skipFrontend) {
   console.log('Compiling frontend dist now...');
-  execSync('npm --prefix frontend run build', { stdio: 'inherit' });
+  execSync('npm --prefix frontend run build', { cwd: ROOT_DIR, stdio: 'inherit' });
 } else if (!fs.existsSync(uiDistIndex)) {
   console.log('Frontend dist not found. Compiling frontend now...');
-  execSync('npm --prefix frontend install && npm --prefix frontend run build', { stdio: 'inherit' });
+  execSync('npm --prefix frontend install && npm --prefix frontend run build', {
+    cwd: ROOT_DIR,
+    stdio: 'inherit'
+  });
 }
 
-// 1.2 Ensure server node_modules are installed and up to date
+// 1.3 Ensure server node_modules are installed and up to date
 const serverPkgPath = path.join(ROOT_DIR, 'app/server/package.json');
 if (fs.existsSync(serverPkgPath)) {
   const serverPkg = JSON.parse(fs.readFileSync(serverPkgPath, 'utf8'));
@@ -32,7 +67,10 @@ if (fs.existsSync(serverPkgPath)) {
   const missingDeps = requiredDeps.filter(dep => !fs.existsSync(path.join(ROOT_DIR, 'app/server/node_modules', dep)));
   if (missingDeps.length > 0) {
     console.log(`Missing server dependencies (${missingDeps.join(', ')}). Installing now...`);
-    execSync('npm --prefix app/server install --omit=dev --cache /tmp/.npm-cache', { stdio: 'inherit' });
+    execSync('npm --prefix app/server install --omit=dev --cache /tmp/.npm-cache', {
+      cwd: ROOT_DIR,
+      stdio: 'inherit'
+    });
   }
 }
 
@@ -50,7 +88,11 @@ function extractChangelogFromMd(targetVersion) {
   const changelogPath = path.join(ROOT_DIR, 'CHANGELOGS.md');
   if (fs.existsSync(changelogPath)) {
     const content = fs.readFileSync(changelogPath, 'utf8');
-    const verPattern = targetVersion ? (targetVersion.includes('.') && targetVersion.split('.').length === 2 ? `${targetVersion.replace(/\./g, '\\.')}(\\.0)?` : targetVersion.replace(/\./g, '\\.')) : '[0-9.]+';
+    const verPattern = targetVersion
+      ? targetVersion.includes('.') && targetVersion.split('.').length === 2
+        ? `${targetVersion.replace(/\./g, '\\.')}(\\.0)?`
+        : targetVersion.replace(/\./g, '\\.')
+      : '[0-9.]+';
     const regex = new RegExp(`##\\s*\\[?v?${verPattern}\\]?[^\\n]*\\n([\\s\\S]*?)(?=\\n##|\\s*$)`, 'i');
     let match = content.match(regex);
     if (!match) {
@@ -71,6 +113,27 @@ function extractChangelogFromMd(targetVersion) {
   return '';
 }
 
+function getArgValue(flag) {
+  const prefix = `${flag}=`;
+  const eqArg = process.argv.find(arg => arg.startsWith(prefix));
+  if (eqArg) return eqArg.slice(prefix.length);
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) return process.argv[idx + 1];
+  return null;
+}
+
+function removeJunkFiles(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      removeJunkFiles(fullPath);
+    } else if (entry.name === '.DS_Store') {
+      fs.unlinkSync(fullPath);
+    }
+  }
+}
+
 let baseManifest = fs.readFileSync(manifestPath, 'utf8');
 const appnameMatch = baseManifest.match(/^appname=(.+)$/m);
 const versionMatch = baseManifest.match(/^version=(.+)$/m);
@@ -78,10 +141,8 @@ const versionMatch = baseManifest.match(/^version=(.+)$/m);
 const appname = appnameMatch ? appnameMatch[1].trim() : 'novelai';
 let version = versionMatch ? versionMatch[1].trim() : '1.0.0';
 
-// Check for version override (via CLI --version=1.0.1 or APP_VERSION env var)
-const cliVersionArg = process.argv.find(arg => arg.startsWith('--version='));
-const overrideVersion = process.env.APP_VERSION || (cliVersionArg ? cliVersionArg.split('=')[1] : null);
-
+// Check for version override (via CLI --version=1.0.1 / --version 1.0.1 or APP_VERSION env var)
+const overrideVersion = process.env.APP_VERSION || getArgValue('--version');
 if (overrideVersion) {
   version = overrideVersion.replace(/^v/, '').trim();
   console.log(`Using target version override: ${version}`);
@@ -89,8 +150,15 @@ if (overrideVersion) {
 }
 
 const isDev = process.env.DEV_BUILD === 'true' || process.argv.includes('--dev');
+const noSign = process.env.FNPACK_NOSIGN === 'true' || process.argv.includes('--nosign');
+const keyPath = process.env.FNOS_KEY_PATH || getArgValue('--key');
+const certPath = process.env.FNOS_CERT_PATH || getArgValue('--cert');
+
 if (isDev) {
   console.log('Dev build mode active');
+}
+if (noSign) {
+  console.log('Signing disabled (--nosign); packages are for local debugging only');
 }
 
 // 3. Prepare clean dist directory
@@ -99,34 +167,7 @@ if (fs.existsSync(DIST_DIR)) {
 }
 fs.mkdirSync(DIST_DIR, { recursive: true });
 
-// 4. Build app.tgz with dual layout compatibility:
-//    - Top-level: ui/, server/ (standard fnOS target layout)
-//    - Nested:    app/ui/, app/server/ (legacy layout compatibility)
-const appStaging = path.join(DIST_DIR, 'app_payload_staging');
-fs.mkdirSync(appStaging, { recursive: true });
-
-// Copy ui/ and server/ directly to top-level
-execSync(`cp -R "${path.join(ROOT_DIR, 'app/ui')}" "${appStaging}/"`);
-execSync(`cp -R "${path.join(ROOT_DIR, 'app/server')}" "${appStaging}/"`);
-
-// Also provide app/ subdirectory mapping for dual-path resilience
-const nestedAppDir = path.join(appStaging, 'app');
-fs.mkdirSync(nestedAppDir, { recursive: true });
-execSync(`cp -R "${path.join(ROOT_DIR, 'app/ui')}" "${nestedAppDir}/"`);
-execSync(`cp -R "${path.join(ROOT_DIR, 'app/server')}" "${nestedAppDir}/"`);
-
-const tempAppTgz = path.join(DIST_DIR, 'app.tgz');
-console.log('Compressing app payload into app.tgz...');
-execSync(`COPYFILE_DISABLE=1 tar --exclude=".DS_Store" -czf "${tempAppTgz}" -C "${appStaging}" .`);
-
-// Clean temporary staging for app.tgz
-fs.rmSync(appStaging, { recursive: true, force: true });
-
-const appTgzBuffer = fs.readFileSync(tempAppTgz);
-const appTgzMd5 = crypto.createHash('md5').update(appTgzBuffer).digest('hex');
-console.log(`app.tgz MD5 Checksum: ${appTgzMd5}`);
-
-// Supported matrix
+// Supported architecture matrix
 const TARGETS = [
   { name: 'all', platform: 'all' },
   { name: 'amd64', platform: 'x86' },
@@ -140,10 +181,8 @@ for (const target of TARGETS) {
   const stagingDir = path.join(DIST_DIR, `staging_${target.name}`);
   fs.mkdirSync(stagingDir, { recursive: true });
 
-  // Copy app.tgz
-  fs.copyFileSync(tempAppTgz, path.join(stagingDir, 'app.tgz'));
-
-  // Copy outer package components
+  // Copy official fnpack project layout
+  execSync(`cp -R "${path.join(ROOT_DIR, 'app')}" "${stagingDir}/"`);
   execSync(`cp -R "${path.join(ROOT_DIR, 'cmd')}" "${stagingDir}/"`);
   execSync(`cp -R "${path.join(ROOT_DIR, 'config')}" "${stagingDir}/"`);
   if (fs.existsSync(path.join(ROOT_DIR, 'wizard'))) {
@@ -151,7 +190,6 @@ for (const target of TARGETS) {
   } else {
     fs.mkdirSync(path.join(stagingDir, 'wizard'), { recursive: true });
   }
-  execSync(`cp -R "${path.join(ROOT_DIR, 'app/ui')}" "${stagingDir}/"`);
   execSync(`cp "${path.join(ROOT_DIR, 'ICON.PNG')}" "${stagingDir}/"`);
   execSync(`cp "${path.join(ROOT_DIR, 'ICON_256.PNG')}" "${stagingDir}/"`);
   if (fs.existsSync(path.join(ROOT_DIR, 'PACKAGE_ICON.PNG'))) {
@@ -160,19 +198,21 @@ for (const target of TARGETS) {
   if (fs.existsSync(path.join(ROOT_DIR, 'PACKAGE_ICON_256.PNG'))) {
     execSync(`cp "${path.join(ROOT_DIR, 'PACKAGE_ICON_256.PNG')}" "${stagingDir}/"`);
   }
+  removeJunkFiles(stagingDir);
 
-  // Build target manifest
+  // Build target manifest (fnpack automatically packs app/ into app.tgz and fills checksum)
   let targetManifest = baseManifest.trim();
-  // Adjust platform
   if (targetManifest.match(/^platform=.*$/m)) {
     targetManifest = targetManifest.replace(/^platform=.*$/m, `platform=${target.platform}`);
   } else {
     targetManifest += `\nplatform=${target.platform}`;
   }
-  // Ensure no os_min_version block
   targetManifest = targetManifest.replace(/^os_min_version=.*$/m, '').trim();
 
-  // Inject or update changelog from CHANGELOGS.md
+  if (!targetManifest.match(/^install_dep_apps=.*$/m)) {
+    targetManifest += '\ninstall_dep_apps=nodejs_v22';
+  }
+
   const changelog = extractChangelogFromMd(version);
   if (changelog) {
     if (targetManifest.match(/^changelog=.*$/m)) {
@@ -182,19 +222,36 @@ for (const target of TARGETS) {
     }
   }
 
-  // Remove existing checksum if present
-  targetManifest = targetManifest.replace(/^checksum=.*$/m, '').trim();
-  // Append checksum
-  targetManifest += `\nchecksum=${appTgzMd5}\n`;
-
+  targetManifest = targetManifest.replace(/^checksum=.*$/m, '').trim() + '\n';
   fs.writeFileSync(path.join(stagingDir, 'manifest'), targetManifest, 'utf8');
 
-  // Package into final .fpk
+  // Remove any leftover output file before running fnpack
+  const rawOutputFpk = path.join(DIST_DIR, `${appname}.fpk`);
+  if (fs.existsSync(rawOutputFpk)) {
+    fs.unlinkSync(rawOutputFpk);
+  }
+
+  // Invoke official fnpack build
+  const buildArgs = ['build', '-d', stagingDir];
+  if (noSign) {
+    buildArgs.push('--nosign');
+  } else if (keyPath && certPath) {
+    buildArgs.push('--key', path.resolve(keyPath), '--cert', path.resolve(certPath));
+  }
+
+  execFileSync(fnpackBin, buildArgs, {
+    cwd: DIST_DIR,
+    stdio: 'inherit'
+  });
+
+  if (!fs.existsSync(rawOutputFpk)) {
+    throw new Error(`Expected fnpack output not found at ${rawOutputFpk}`);
+  }
+
   const fpkFileName = `${appname}_${version}_${target.name}.fpk`;
   const fpkPath = path.join(DIST_DIR, fpkFileName);
+  fs.renameSync(rawOutputFpk, fpkPath);
 
-  execSync(`COPYFILE_DISABLE=1 tar --exclude=".DS_Store" -czf "${fpkPath}" -C "${stagingDir}" manifest app.tgz cmd config wizard ui ICON.PNG ICON_256.PNG PACKAGE_ICON.PNG PACKAGE_ICON_256.PNG`);
-  
   // Clean staging
   fs.rmSync(stagingDir, { recursive: true, force: true });
 
@@ -203,10 +260,6 @@ for (const target of TARGETS) {
   builtPackages.push({ name: fpkFileName, path: fpkPath, size: sizeMb, target: target.name });
 }
 
-// Clean temporary app.tgz
-fs.unlinkSync(tempAppTgz);
-
-// If in dev mode, also create alias: mslfrp-dev.fpk
 if (isDev) {
   const primaryPkg = builtPackages.find(p => p.target === 'all') || builtPackages[0];
   if (primaryPkg) {

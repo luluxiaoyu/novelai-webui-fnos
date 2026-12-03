@@ -11,7 +11,13 @@ app/server/node_modules/
 app.sock
 *.log
 *.pid
+*.fpk
+*.pem
+*.key
+*.crt
 app.tgz
+fnpack
+RELEASE_NOTES.md
 .DS_Store
 .idea/
 .vscode/
